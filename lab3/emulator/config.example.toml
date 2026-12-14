@@ -1,0 +1,38 @@
+# Приклад конфігурації емулятора. Скопіюйте в config.toml (він у .gitignore) і змініть.
+# Змінні середовища мають пріоритет над цим файлом:
+#   EMULATOR_URL, EMULATOR_API_KEY, EMULATOR_DURATION_SECONDS, EMULATOR_INTERVALS_MS
+
+[target]
+# Адреса приймача. Локально: мок-приймач. Для хмари: адреса з `terraform output`.
+url = "http://localhost:8080/measurements"
+# Ключ НЕ записуйте сюди (файл може потрапити в git): задайте змінну EMULATOR_API_KEY.
+api_key = ""
+timeout_seconds = 5
+max_in_flight = 200        # скільки запитів може бути «в польоті» одночасно
+
+[run]
+duration_seconds = 300     # 0 = працювати до Ctrl+C. Для демонстрації досить 300-600 с.
+log_every_seconds = 5
+anomaly_probability = 0.01 # частка викидів, щоб обробці було що знаходити
+
+# Три датчики різних типів. interval_ms: від 20 до 100 мс.
+[[sensors]]
+sensor_id = "temp-01"
+sensor_type = "temperature"   # одиниця за замовчуванням: °C
+interval_ms = 50
+lat = 49.8397
+lon = 24.0297
+
+[[sensors]]
+sensor_id = "hum-01"
+sensor_type = "humidity"      # %
+interval_ms = 30
+lat = 49.8412
+lon = 24.0315
+
+[[sensors]]
+sensor_id = "lux-01"
+sensor_type = "illuminance"   # lx
+interval_ms = 80
+lat = 49.8385
+lon = 24.0268

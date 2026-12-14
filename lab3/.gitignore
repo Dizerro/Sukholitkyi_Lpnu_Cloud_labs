@@ -1,0 +1,16 @@
+config.toml
+.env
+*.env
+
+__pycache__/
+*.pyc
+.venv/
+
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+
+build/
+*.zip

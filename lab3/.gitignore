@@ -1,16 +1,21 @@
+# Конфігурація з ключами
 config.toml
 .env
 *.env
 
+# Python
 __pycache__/
 *.pyc
 .venv/
 
+# Terraform: стан містить секрети, не комітити
 .terraform/
 *.tfstate
 *.tfstate.*
 *.tfvars
 !*.tfvars.example
 
-build/
+# Пакети функцій, що збирає Terraform (порожня папка лишається завдяки .gitkeep)
+build/*
+!build/.gitkeep
 *.zip

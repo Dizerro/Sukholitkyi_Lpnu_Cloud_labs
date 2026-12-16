@@ -7,8 +7,12 @@
 і кількість помилок.
 
 Конфігурація: файл TOML (--config) і змінні середовища (мають пріоритет над файлом):
-  EMULATOR_URL, EMULATOR_API_KEY, EMULATOR_DURATION_SECONDS,
+  EMULATOR_URL, EMULATOR_API_KEY, EMULATOR_DURATION_SECONDS, EMULATOR_RETRIES,
   EMULATOR_INTERVALS_MS="temp-01=50,hum-01=30,lux-01=80"
+
+Повторні спроби: на тимчасові відмови (429, 500, 502, 503, 504 і мережеві помилки) запит
+повторюється з експоненційною затримкою і випадковим розкидом. Повторюється те саме повідомлення
+з тим самим measured_at, тому обробка на боці хмари може відкинути дублі.
 """
 import argparse
 import asyncio
@@ -43,6 +47,9 @@ class ConfigError(Exception):
     pass
 
 
+# ----------------------------------------------------------------------------------------
+# Конфігурація
+# ----------------------------------------------------------------------------------------
 @dataclass
 class SensorCfg:
     sensor_id: str
@@ -58,6 +65,8 @@ class Config:
     url: str
     api_key: str
     timeout: float
+    retries: int
+    retry_base_ms: int
     max_in_flight: int
     duration: float
     log_every: float
@@ -84,6 +93,8 @@ def load_config(path):
             url=env.get("EMULATOR_URL", target.get("url", "http://localhost:8080/measurements")),
             api_key=env.get("EMULATOR_API_KEY", target.get("api_key", "")),
             timeout=float(target.get("timeout_seconds", 5)),
+            retries=int(env.get("EMULATOR_RETRIES", target.get("retries", 3))),
+            retry_base_ms=int(target.get("retry_base_ms", 200)),
             max_in_flight=int(target.get("max_in_flight", 200)),
             duration=float(env.get("EMULATOR_DURATION_SECONDS", run.get("duration_seconds", 300))),
             log_every=float(run.get("log_every_seconds", 5)),
@@ -93,6 +104,7 @@ def load_config(path):
     except (TypeError, ValueError) as e:
         raise ConfigError(f"некоректне значення в конфігурації: {e}")
 
+    # Перевизначення частот зі змінної середовища: "temp-01=50,hum-01=30"
     overrides = {}
     if env.get("EMULATOR_INTERVALS_MS"):
         for part in env["EMULATOR_INTERVALS_MS"].split(","):
@@ -138,11 +150,17 @@ def validate(cfg):
                               f"{MIN_INTERVAL_MS}-{MAX_INTERVAL_MS} мс")
         if not (-90 <= s.lat <= 90 and -180 <= s.lon <= 180):
             raise ConfigError(f"{s.sensor_id}: некоректні координати")
+    if not 0 <= cfg.retries <= 10 or cfg.retry_base_ms < 1:
+        raise ConfigError("retries має бути від 0 до 10, retry_base_ms додатним")
     if cfg.max_in_flight < 1 or cfg.timeout <= 0 or cfg.log_every <= 0:
         raise ConfigError("max_in_flight, timeout_seconds і log_every_seconds мають бути додатними")
     if not 0 <= cfg.anomaly_probability <= 1:
         raise ConfigError("anomaly_probability має бути від 0 до 1")
 
+
+# ----------------------------------------------------------------------------------------
+# Моделі вимірювань: кожен тип датчика передає свій параметр зі своєю одиницею
+# ----------------------------------------------------------------------------------------
 class SignalModel:
     """Повільна зміна значення навколо добової норми. Іноді (anomaly_probability)
     віддає викид, щоб було що знаходити обробці (перевірка діапазону, аномалії).
@@ -178,7 +196,7 @@ class SignalModel:
             if self.type == "temperature":
                 value += r.choice((-1, 1)) * r.uniform(15, 30)
             elif self.type == "humidity":
-                value += r.choice((-1, 1)) * r.uniform(30, 50)
+                value += r.choice((-1, 1)) * r.uniform(30, 50)  # може вийти за 0-100 %
             else:
                 value *= r.uniform(3, 6)
         return round(value, 2)
@@ -193,7 +211,7 @@ class Sensor:
     def message(self):
         now = datetime.now(timezone.utc)
         ms = int(now.timestamp() * 1000)
-        if ms <= self._last_ms:
+        if ms <= self._last_ms:  # час вимірювань одного датчика суворо зростає (ключ ідемпотентності)
             ms = self._last_ms + 1
         self._last_ms = ms
         dt = datetime.fromtimestamp(ms // 1000, tz=timezone.utc)
@@ -207,10 +225,16 @@ class Sensor:
             "measured_at": measured_at,
         }
 
+
+# ----------------------------------------------------------------------------------------
+# Лічильники та надсилання
+# ----------------------------------------------------------------------------------------
 class Stats:
     def __init__(self):
         self.sent, self.ok, self.errors = Counter(), Counter(), Counter()
-        self.error_kinds = Counter()
+        self.retries, self.recovered = Counter(), Counter()  # повторні спроби; успіх лише після повтору
+        self.error_kinds = Counter()  # причини остаточних помилок
+        self.failed_attempts = Counter()  # причини кожної невдалої спроби, зокрема відновлених повтором
         self.logged_errors = 0
 
     def total(self, counter):
@@ -219,21 +243,40 @@ class Stats:
     def error(self, sensor_id, kind, detail):
         self.errors[sensor_id] += 1
         self.error_kinds[kind] += 1
-        if self.logged_errors < 5:
+        if self.logged_errors < 5:  # решту помилок видно в лічильниках
             self.logged_errors += 1
             log.warning("помилка надсилання %s: %s %s", sensor_id, kind, detail)
+
+
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}  # тимчасові відмови; 400/401/413 повторювати марно
+
+
+def backoff_seconds(cfg, attempt):
+    """200, 400, 800... мс (retry_base_ms * 2^attempt) з розкидом 50-100 %, не більше 2 с."""
+    delay = min(2.0, cfg.retry_base_ms / 1000 * 2 ** attempt)
+    return delay * random.uniform(0.5, 1.0)
 
 
 async def send(client, cfg, sensor, msg, stats, sem):
     sid = sensor.cfg.sensor_id
     try:
-        r = await client.post(cfg.url, json=msg, headers={"x-api-key": cfg.api_key})
-        if 200 <= r.status_code < 300:
-            stats.ok[sid] += 1
-        else:
-            stats.error(sid, f"HTTP {r.status_code}", r.text[:200])
-    except Exception as e:
-        stats.error(sid, type(e).__name__, str(e)[:200])
+        for attempt in range(cfg.retries + 1):
+            try:
+                r = await client.post(cfg.url, json=msg, headers={"x-api-key": cfg.api_key})
+                if 200 <= r.status_code < 300:
+                    stats.ok[sid] += 1
+                    if attempt:
+                        stats.recovered[sid] += 1
+                    return
+                kind, detail, retryable = f"HTTP {r.status_code}", r.text[:200], r.status_code in RETRYABLE_STATUS
+            except Exception as e:  # мережеві помилки, таймаути: теж тимчасові
+                kind, detail, retryable = type(e).__name__, str(e)[:200], True
+            stats.failed_attempts[kind] += 1
+            if not retryable or attempt == cfg.retries:
+                stats.error(sid, kind, detail)
+                return
+            stats.retries[sid] += 1
+            await asyncio.sleep(backoff_seconds(cfg, attempt))
     finally:
         sem.release()
 
@@ -250,9 +293,9 @@ async def sensor_loop(sensor, client, cfg, stats, stop, sem):
             if stop.is_set():
                 break
         next_t += interval
-        if loop.time() - next_t > 1.0:
+        if loop.time() - next_t > 1.0:  # сильно відстаємо: не намагаємось «наздогнати» пачкою
             next_t = loop.time()
-        await sem.acquire()
+        await sem.acquire()  # обмеження кількості запитів «в польоті»
         stats.sent[sensor.cfg.sensor_id] += 1
         task = asyncio.create_task(send(client, cfg, sensor, sensor.message(), stats, sem))
         pending.add(task)
@@ -275,8 +318,8 @@ async def reporter(cfg, sensors, stats, stop):
         per_sensor = " | ".join(
             f"{s.cfg.sensor_id}: {stats.sent[s.cfg.sensor_id]}/{stats.errors[s.cfg.sensor_id]}"
             for s in sensors)
-        log.info("надіслано=%d помилок=%d (%.0f повід./с) | надіслано/помилок: %s",
-                 sent, stats.total(stats.errors), rate, per_sensor)
+        log.info("надіслано=%d помилок=%d повторів=%d (%.0f повід./с) | надіслано/помилок: %s",
+                 sent, stats.total(stats.errors), stats.total(stats.retries), rate, per_sensor)
 
 
 async def amain(cfg):
@@ -285,7 +328,7 @@ async def amain(cfg):
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop.set)
-        except NotImplementedError:
+        except NotImplementedError:  # Windows
             pass
     if cfg.duration > 0:
         loop.call_later(cfg.duration, stop.set)
@@ -293,9 +336,10 @@ async def amain(cfg):
     sensors = [Sensor(s, cfg.anomaly_probability) for s in cfg.sensors]
     stats, sem = Stats(), asyncio.Semaphore(cfg.max_in_flight)
 
-    log.info("старт: адреса=%s, ключ %s, тривалість=%s", cfg.url,
+    log.info("старт: адреса=%s, ключ %s, тривалість=%s, повторні спроби: %s", cfg.url,
              "задано" if cfg.api_key else "НЕ задано",
-             f"{cfg.duration:.0f} с" if cfg.duration > 0 else "до Ctrl+C")
+             f"{cfg.duration:.0f} с" if cfg.duration > 0 else "до Ctrl+C",
+             f"до {cfg.retries} (затримка від {cfg.retry_base_ms} мс)" if cfg.retries else "вимкнено")
     for s in cfg.sensors:
         log.info("  датчик %s (%s, %s) кожні %d мс", s.sensor_id, s.sensor_type, s.unit, s.interval_ms)
 
@@ -311,11 +355,15 @@ async def amain(cfg):
     sent, errors = stats.total(stats.sent), stats.total(stats.errors)
     log.info("зупинено через %.1f с: надіслано=%d, успішно=%d, помилок=%d, у середньому %.1f повід./с",
              elapsed, sent, stats.total(stats.ok), errors, sent / elapsed if elapsed else 0)
+    log.info("  повторних спроб=%d, відновлено повтором=%d", stats.total(stats.retries), stats.total(stats.recovered))
     for s in cfg.sensors:
         i = s.sensor_id
-        log.info("  %s: надіслано=%d, успішно=%d, помилок=%d", i, stats.sent[i], stats.ok[i], stats.errors[i])
+        log.info("  %s: надіслано=%d, успішно=%d, помилок=%d, повторів=%d", i, stats.sent[i], stats.ok[i],
+                 stats.errors[i], stats.retries[i])
+    if stats.failed_attempts:
+        log.info("  невдалі спроби за видами: %s", dict(stats.failed_attempts))
     if stats.error_kinds:
-        log.info("  помилки за видами: %s", dict(stats.error_kinds))
+        log.info("  остаточні помилки за видами: %s", dict(stats.error_kinds))
     return 1 if sent and not stats.total(stats.ok) else 0
 
 

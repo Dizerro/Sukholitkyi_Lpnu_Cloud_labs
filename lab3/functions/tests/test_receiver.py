@@ -22,7 +22,14 @@ from botocore.exceptions import ClientError  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "receiver"))
+
+
+def load_receiver():
+    """Приймач і обробник мають однакову назву файла app.py, тому завантажуємо під унікальною назвою."""
+    spec = importlib.util.spec_from_file_location("receiver_app", ROOT / "receiver" / "app.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 VALID = {
     "sensor_id": "temp-01",
@@ -51,11 +58,7 @@ class ReceiverTest(unittest.TestCase):
     def setUp(self):
         self.sqs = boto3.client("sqs")
         os.environ["QUEUE_URL"] = self.sqs.create_queue(QueueName="m")["QueueUrl"]
-        # модуль створює клієнт SQS під час імпорту, тому імпортуємо його вже всередині moto
-        for name in ("app",):
-            sys.modules.pop(name, None)
-        import app
-        self.app = app
+        self.app = load_receiver()  # модуль створює клієнт SQS під час завантаження, тому це всередині moto
 
     def queue_messages(self):
         out = []
@@ -189,8 +192,7 @@ class MockParityTest(unittest.TestCase):
         with mock_aws():
             boto3.client("sqs")  # щоб імпорт app не потребував мережі
             os.environ["QUEUE_URL"] = "http://x/q"
-            sys.modules.pop("app", None)
-            import app
+            app = load_receiver()
         cases = [VALID, {}, [], {**VALID, "value": True}, {**VALID, "value": "1"}, {**VALID, "sensor_id": "a b"},
                  {**VALID, "sensor_id": "x" * 65}, {**VALID, "unit": "x" * 17}, {**VALID, "sensor_type": "wind"},
                  {**VALID, "measured_at": "2026-12-14T10:31:46+02:00"}, {**VALID, "measured_at": "x"},

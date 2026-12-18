@@ -1,2 +1,4 @@
 boto3>=1.35
 moto[sqs]>=5.0
+pg8000==1.31.8
+pgserver>=0.1.4

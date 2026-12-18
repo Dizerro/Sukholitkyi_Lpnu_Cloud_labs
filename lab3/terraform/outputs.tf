@@ -16,3 +16,15 @@ output "queue_url" {
 output "receiver_function_name" {
   value = aws_lambda_function.receiver.function_name
 }
+
+output "processor_function_name" {
+  value = aws_lambda_function.processor.function_name
+}
+
+output "dlq_url" {
+  value = aws_sqs_queue.dlq.url
+}
+
+output "db_endpoint" {
+  value = aws_db_instance.main.address
+}
